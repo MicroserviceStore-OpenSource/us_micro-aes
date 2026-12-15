@@ -3,11 +3,7 @@
 #define LOG_INFO_ENABLED    1
 #include "uService.h"
 
-#ifdef US_AI_GENERATED
-    #include "us_public_headers.inc"
-#else /* US_AI_GENERATED */
-    #include "us-Template.h"
-#endif /* US_AI_GENERATED */
+#include "us-MicroAES.h"
 
 #include "us_Internal.h"
 
@@ -15,17 +11,20 @@
 #define CFG_US_MAX_NUM_OF_SESSION   1       /* Let us allow one session at a time */
 #endif
 
-#ifdef US_AI_GENERATED
-    #include "operation_func.inc"
-#else /* US_AI_GENERATED */
-/* Test Sum function for the template */
-int sum(int a, int b) { return a + b; }
+#define US_INVALID_SENDER_ID    (0xFFu)
 
-#endif /* US_AI_GENERATED */
+typedef struct
+{
+    bool     sessionActive;
+    uint8_t  ownerID;
+    uint8_t  key[US_MICROAES_KEY_SIZE];
+} usSessionContext;
 
 PRIVATE void startService(void);
 PRIVATE void processRequest(uint8_t senderID, usRequestPackage* request);
 PRIVATE void sendError(uint8_t receiverID, uint16_t operation, uint8_t status);
+
+PRIVATE usSessionContext usSession;
 
 int main()
 {
@@ -51,10 +50,12 @@ PRIVATE void startService(void)
 {
     usRequestPackage request;
 
-    uint32_t sequenceNo;
-    (void)sequenceNo;
+    uint32_t sequenceNo; (void)sequenceNo;
     usStatus responseStatus;
     uint8_t senderID = 0xFF;
+
+    usSession.sessionActive = false;
+    usSession.ownerID = US_INVALID_SENDER_ID;
 
     while (true)
     {
@@ -78,20 +79,6 @@ PRIVATE void startService(void)
                 receivedLen, USERVICE_PACKAGE_HEADER_SIZE);
         }
 
-#if 0
-        if (responseStatus == usStatus_Success && 
-            receivedLen > <PACKAGE_MAX_SIZE>)
-        {
-            responseStatus = usStatus_InvalidParam_SizeExceedAllowed;
-
-            LOG_PRINTF(" > Received Length (%d) exceed than allowed length(%d)",
-                receivedLen, <PACKAGE_MAX_SIZE>);
-
-            /* Let us just get the header, as not need for the payload */
-            receivedLen = USERVICE_PACKAGE_HEADER_SIZE;
-        }
-#endif
-
         /* Get the message */
         (void)Sys_ReceiveMessage(&senderID, (uint8_t*)&request, receivedLen, &sequenceNo);
 
@@ -113,25 +100,271 @@ PRIVATE void processRequest(uint8_t senderID, usRequestPackage* request)
     usResponsePackage response;
     uint32_t sequenceNo;
 
+    (void)retVal;
+
     response.header = request->header;
+
+    /*
+     * Session ownership check for all operations except AcquireSession.
+     * Only the caller that owns the active session may issue crypto/release
+     * operations.
+     */
+    if (request->header.operation != usOp_AcquireSession)
+    {
+        if ((!usSession.sessionActive) || (usSession.ownerID != senderID))
+        {
+            LOG_ERROR("Session ownership check failed for sender %d", senderID);
+            sendError(senderID, request->header.operation, usStatus_InvalidSession);
+            return;
+        }
+    }
 
     switch (request->header.operation)
     {
-        /*
-         * Request Parser of Each Operation defined in usOperations
-         *  - AI Generated ("us_operation_parser.inc" below)
-         *  - or, Manually Add Cases for each operation below
-         */
-#ifdef US_AI_GENERATED
-        #include "us_operation_parser.inc"
-#else /* US_AI_GENERATED */
-        case usOp_Sum:
-            response.payload.sum.result = sum(request->payload.sum.a, request->payload.sum.b);
+        case usOp_AcquireSession:
+        {
+            if (usSession.sessionActive)
+            {
+                LOG_ERROR("Session already acquired by sender %d", usSession.ownerID);
+                sendError(senderID, request->header.operation, usStatus_NoSessionSlotAvailable);
+                return;
+            }
+
+            us_memcpy(usSession.key, request->payload.acquire.key, US_MICROAES_KEY_SIZE);
+            usSession.ownerID = senderID;
+            usSession.sessionActive = true;
+
             response.header.status = usStatus_Success;
-            response.header.length = sizeof(response.payload.sum);
-            retVal = Sys_SendMessage(senderID, (uint8_t*)&response, sizeof(usResponsePackage), &sequenceNo);
+            response.header.length = sizeof(usResponsePackage);
+            (void)Sys_SendMessage(senderID, (uint8_t*)&response, sizeof(usResponsePackage), &sequenceNo);
             break;
-#endif /* US_AI_GENERATED */
+        }
+
+        case usOp_ReleaseSession:
+        {
+            us_memset(usSession.key, 0, US_MICROAES_KEY_SIZE);
+            usSession.ownerID = US_INVALID_SENDER_ID;
+            usSession.sessionActive = false;
+
+            response.header.status = usStatus_Success;
+            response.header.length = sizeof(usResponsePackage);
+            (void)Sys_SendMessage(senderID, (uint8_t*)&response, sizeof(usResponsePackage), &sequenceNo);
+            break;
+        }
+
+        case usOp_ECB_encrypt:
+        {
+            if (request->payload.ecb.dataLen > US_MICROAES_MAX_DATA_SIZE)
+            {
+                LOG_ERROR("ECB encrypt data size exceed allowed");
+                sendError(senderID, request->header.operation, usStatus_InvalidParam_SizeExceedAllowed);
+                return;
+            }
+
+            AES_ECB_encrypt(usSession.key, request->payload.ecb.data,
+                request->payload.ecb.dataLen, response.payload.ecb.data);
+
+            response.payload.ecb.dataLen = request->payload.ecb.dataLen;
+            response.header.status = usStatus_Success;
+            response.header.length = sizeof(usResponsePackage);
+            (void)Sys_SendMessage(senderID, (uint8_t*)&response, sizeof(usResponsePackage), &sequenceNo);
+            break;
+        }
+
+        case usOp_ECB_decrypt:
+        {
+            if (request->payload.ecb.dataLen > US_MICROAES_MAX_DATA_SIZE)
+            {
+                LOG_ERROR("ECB decrypt data size exceed allowed");
+                sendError(senderID, request->header.operation, usStatus_InvalidParam_SizeExceedAllowed);
+                return;
+            }
+
+            AES_ECB_decrypt(usSession.key, request->payload.ecb.data,
+                request->payload.ecb.dataLen, response.payload.ecb.data);
+
+            response.payload.ecb.dataLen = request->payload.ecb.dataLen;
+            response.header.status = usStatus_Success;
+            response.header.length = sizeof(usResponsePackage);
+            (void)Sys_SendMessage(senderID, (uint8_t*)&response, sizeof(usResponsePackage), &sequenceNo);
+            break;
+        }
+
+        case usOp_CBC_encrypt:
+        {
+            char err;
+
+            if (request->payload.cbc.dataLen > US_MICROAES_MAX_DATA_SIZE)
+            {
+                LOG_ERROR("CBC encrypt data size exceed allowed");
+                sendError(senderID, request->header.operation, usStatus_InvalidParam_SizeExceedAllowed);
+                return;
+            }
+
+            err = AES_CBC_encrypt(usSession.key, request->payload.cbc.iv,
+                request->payload.cbc.data, request->payload.cbc.dataLen,
+                response.payload.cbc.data);
+            if (err != 0)
+            {
+                LOG_ERROR("AES_CBC_encrypt failed : %d", (int)err);
+                sendError(senderID, request->header.operation, usStatus_InvalidParam_UnsufficientSize);
+                return;
+            }
+
+            response.payload.cbc.dataLen = request->payload.cbc.dataLen;
+            response.header.status = usStatus_Success;
+            response.header.length = sizeof(usResponsePackage);
+            (void)Sys_SendMessage(senderID, (uint8_t*)&response, sizeof(usResponsePackage), &sequenceNo);
+            break;
+        }
+
+        case usOp_CBC_decrypt:
+        {
+            char err;
+
+            if (request->payload.cbc.dataLen > US_MICROAES_MAX_DATA_SIZE)
+            {
+                LOG_ERROR("CBC decrypt data size exceed allowed");
+                sendError(senderID, request->header.operation, usStatus_InvalidParam_SizeExceedAllowed);
+                return;
+            }
+
+            err = AES_CBC_decrypt(usSession.key, request->payload.cbc.iv,
+                request->payload.cbc.data, request->payload.cbc.dataLen,
+                response.payload.cbc.data);
+            if (err != 0)
+            {
+                LOG_ERROR("AES_CBC_decrypt failed : %d", (int)err);
+                sendError(senderID, request->header.operation, usStatus_InvalidParam_UnsufficientSize);
+                return;
+            }
+
+            response.payload.cbc.dataLen = request->payload.cbc.dataLen;
+            response.header.status = usStatus_Success;
+            response.header.length = sizeof(usResponsePackage);
+            (void)Sys_SendMessage(senderID, (uint8_t*)&response, sizeof(usResponsePackage), &sequenceNo);
+            break;
+        }
+
+        case usOp_CFB_encrypt:
+        {
+            if (request->payload.cfb.dataLen > US_MICROAES_MAX_DATA_SIZE)
+            {
+                LOG_ERROR("CFB encrypt data size exceed allowed");
+                sendError(senderID, request->header.operation, usStatus_InvalidParam_SizeExceedAllowed);
+                return;
+            }
+
+            AES_CFB_encrypt(usSession.key, request->payload.cfb.iv,
+                request->payload.cfb.data, request->payload.cfb.dataLen,
+                response.payload.cfb.data);
+
+            response.payload.cfb.dataLen = request->payload.cfb.dataLen;
+            response.header.status = usStatus_Success;
+            response.header.length = sizeof(usResponsePackage);
+            (void)Sys_SendMessage(senderID, (uint8_t*)&response, sizeof(usResponsePackage), &sequenceNo);
+            break;
+        }
+
+        case usOp_CFB_decrypt:
+        {
+            if (request->payload.cfb.dataLen > US_MICROAES_MAX_DATA_SIZE)
+            {
+                LOG_ERROR("CFB decrypt data size exceed allowed");
+                sendError(senderID, request->header.operation, usStatus_InvalidParam_SizeExceedAllowed);
+                return;
+            }
+
+            AES_CFB_decrypt(usSession.key, request->payload.cfb.iv,
+                request->payload.cfb.data, request->payload.cfb.dataLen,
+                response.payload.cfb.data);
+
+            response.payload.cfb.dataLen = request->payload.cfb.dataLen;
+            response.header.status = usStatus_Success;
+            response.header.length = sizeof(usResponsePackage);
+            (void)Sys_SendMessage(senderID, (uint8_t*)&response, sizeof(usResponsePackage), &sequenceNo);
+            break;
+        }
+
+        case usOp_OFB_encrypt:
+        {
+            if (request->payload.ofb.dataLen > US_MICROAES_MAX_DATA_SIZE)
+            {
+                LOG_ERROR("OFB encrypt data size exceed allowed");
+                sendError(senderID, request->header.operation, usStatus_InvalidParam_SizeExceedAllowed);
+                return;
+            }
+
+            AES_OFB_encrypt(usSession.key, request->payload.ofb.iv,
+                request->payload.ofb.data, request->payload.ofb.dataLen,
+                response.payload.ofb.data);
+
+            response.payload.ofb.dataLen = request->payload.ofb.dataLen;
+            response.header.status = usStatus_Success;
+            response.header.length = sizeof(usResponsePackage);
+            (void)Sys_SendMessage(senderID, (uint8_t*)&response, sizeof(usResponsePackage), &sequenceNo);
+            break;
+        }
+
+        case usOp_OFB_decrypt:
+        {
+            if (request->payload.ofb.dataLen > US_MICROAES_MAX_DATA_SIZE)
+            {
+                LOG_ERROR("OFB decrypt data size exceed allowed");
+                sendError(senderID, request->header.operation, usStatus_InvalidParam_SizeExceedAllowed);
+                return;
+            }
+
+            AES_OFB_decrypt(usSession.key, request->payload.ofb.iv,
+                request->payload.ofb.data, request->payload.ofb.dataLen,
+                response.payload.ofb.data);
+
+            response.payload.ofb.dataLen = request->payload.ofb.dataLen;
+            response.header.status = usStatus_Success;
+            response.header.length = sizeof(usResponsePackage);
+            (void)Sys_SendMessage(senderID, (uint8_t*)&response, sizeof(usResponsePackage), &sequenceNo);
+            break;
+        }
+
+        case usOp_CTR_encrypt:
+        {
+            if (request->payload.ctr.dataLen > US_MICROAES_MAX_DATA_SIZE)
+            {
+                LOG_ERROR("CTR encrypt data size exceed allowed");
+                sendError(senderID, request->header.operation, usStatus_InvalidParam_SizeExceedAllowed);
+                return;
+            }
+
+            AES_CTR_encrypt(usSession.key, request->payload.ctr.iv,
+                request->payload.ctr.data, request->payload.ctr.dataLen,
+                response.payload.ctr.data);
+
+            response.payload.ctr.dataLen = request->payload.ctr.dataLen;
+            response.header.status = usStatus_Success;
+            response.header.length = sizeof(usResponsePackage);
+            (void)Sys_SendMessage(senderID, (uint8_t*)&response, sizeof(usResponsePackage), &sequenceNo);
+            break;
+        }
+
+        case usOp_CTR_decrypt:
+        {
+            if (request->payload.ctr.dataLen > US_MICROAES_MAX_DATA_SIZE)
+            {
+                LOG_ERROR("CTR decrypt data size exceed allowed");
+                sendError(senderID, request->header.operation, usStatus_InvalidParam_SizeExceedAllowed);
+                return;
+            }
+
+            AES_CTR_decrypt(usSession.key, request->payload.ctr.iv,
+                request->payload.ctr.data, request->payload.ctr.dataLen,
+                response.payload.ctr.data);
+
+            response.payload.ctr.dataLen = request->payload.ctr.dataLen;
+            response.header.status = usStatus_Success;
+            response.header.length = sizeof(usResponsePackage);
+            (void)Sys_SendMessage(senderID, (uint8_t*)&response, sizeof(usResponsePackage), &sequenceNo);
+            break;
+        }
 
         /* Unrecognised operation */
         default:

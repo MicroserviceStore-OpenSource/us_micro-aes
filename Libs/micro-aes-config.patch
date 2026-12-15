@@ -1,0 +1,28 @@
+--- a/micro_aes.h
++++ b/micro_aes.h
+@@
+ /**----------------------------------------------------------------------------
+ Refer to the bottom of this file for more details and the list of macros ...
+ -----------------------------------------------------------------------------*/
+ 
++/* us-MicroAES configuration: AES-256 with unauthenticated modes only.       */
++/* These guards allow the values to be overridden from the build CFLAGS.     */
++#ifndef AES___
+ #define AES___     256    /* or 128, 192; you can also use AES128, AES192, AES256 */
++#endif
+ 
++#ifndef ECB
+ #define ECB         1     /* Electronic Codebook (Insecure! use only in test) */
++#endif
++#ifndef CBC
+ #define CBC         1     /* Cipher Block Chaining (w/ CTS or padding methods) */
++#endif
++#ifndef CFB
+ #define CFB         1     /* Cipher Feedback (using default block size = 128b) */
++#endif
++#ifndef OFB
+ #define OFB         1     /* Output Feedback (using default block size = 128b) */
++#endif
++#ifndef CTR
+ #define CTR         1     /* Counter-block (using the default block size 128b) */
++#endif

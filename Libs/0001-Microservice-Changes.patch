@@ -1,0 +1,97 @@
+diff --git a/micro_aes.c b/micro_aes.c
+index 936868f..6fbd2ca 100644
+--- a/micro_aes.c
++++ b/micro_aes.c
+@@ -10,6 +10,16 @@
+ 
+ #include "micro_aes.h"
+ 
++/* Microservice Modification. No Standard Library */
++#define memcpy      us_memcpy
++#define memset      us_memset
++#define memcmp      us_memcmp
++
++extern void us_memcpy(void* destination, const void* source, size_t length);
++extern void us_memset(void* destination, uint8_t value, size_t length);
++extern int us_memcmp(const void* ptr1, const void* ptr2, size_t length);
++
++
+ /*----------------------------------------------------------------------------*\
+                               Constants and MACROs
+ \*----------------------------------------------------------------------------*/
+@@ -83,14 +93,31 @@ typedef uint8_t state_t[Nb][4];
+ #define SBoxValue(x)      *(sbox + x)
+ #define InvSBoxValue(x)    (rsbox[x])    /* omitted dynamic s-box calculation */
+ 
+-#define COPYDWORD(x, y)   *(int32_t*) &y  = *(int32_t*) &x
+-#define XOR32BITS(x, y)   *(int32_t*) &y ^= *(int32_t*) &x
++static void copyBytes( void* dest, const void* src, size_t length )
++{
++    uint8_t* d = (uint8_t*) dest;
++    const uint8_t* s = (const uint8_t*) src;
+ 
+-#ifdef INT64_MAX
+-#define XOR64BITS(x, y)   *(int64_t*) &y ^= *(int64_t*) &x
+-#else
+-#define XOR64BITS(x, y)   XOR32BITS(x, y);  XOR32BITS(*(&x + 4), *(&y + 4))
+-#endif
++    while (length--)
++    {
++        *d++ = *s++;
++    }
++}
++
++static void xorBytes( void* dest, const void* src, size_t length )
++{
++    uint8_t* d = (uint8_t*) dest;
++    const uint8_t* s = (const uint8_t*) src;
++
++    while (length--)
++    {
++        *d++ ^= *s++;
++    }
++}
++
++#define COPYDWORD(x, y)   copyBytes( &(y), &(x), 4 )
++#define XOR32BITS(x, y)   xorBytes( &(y), &(x), 4 )
++#define XOR64BITS(x, y)   xorBytes( &(y), &(x), 8 )
+ 
+ #if AVOID_FUNCTION_CALL
+ #define xorBlock(x, y)    XOR64BITS(*(x), *(y));  XOR64BITS((x)[8], (y)[8])
+@@ -111,11 +138,7 @@ static uint8_t xtime( uint8_t x )
+ static void xorBlock( const block_t src, block_t dest )
+ {
+     uint8_t n = BLOCKSIZE;               /* many CPUs do 128-bit xor in a     */
+-    while (n)                            /*  single instruction such as XORPS */
+-    {                                    /* see the file: x86-improvements    */
+-        n -= sizeof (size_t);
+-        *(size_t*) &dest[n] ^= *(size_t const*) &src[n];
+-    }
++    xorBytes( dest, src, BLOCKSIZE );
+ }
+ 
+ #if DECRYPTION
+@@ -1435,11 +1458,13 @@ static void polyval( const block_t H, const void* aData, const void* pntxt,
+ static void GCM_SIVsetup( const uint8_t* key, const uint8_t* nonce, block_t AK )
+ {
+     uint8_t iv[5 * HB + KEYSIZE], *h, *k;
++    uint32_t counter = 0;
+     k = h = iv + BLOCKSIZE;
+     memcpy( iv + 4, nonce, SIVGCM_NONCE_LEN );
+ 
+     AES_setkey( key );
+-    for (*(int32_t*) iv = 0; *iv < 2 + Nk / 2; ++*iv)
++    memcpy( iv, &counter, sizeof counter );
++    for (; *iv < 2 + Nk / 2; ++*iv)
+     {
+         rijndaelEncrypt( iv, k );                /* encrypt & take half, then */
+         k += HB;                                 /* ..increment iv's LSB      */
+@@ -1624,7 +1649,7 @@ char AES_EAX_decrypt( const uint8_t* key, const uint8_t* nonce,
+     siv[12] &= 0x7F;
+     siv[14] &= 0x7F;                             /*  clear 2 bits to get N'   */
+ 
+-    if (*(int32_t*) &mac[12] != 0)               /*  result of mac validation */
++    if ((mac[12] | mac[13] | mac[14] | mac[15]) != 0)
+ #else
+     getSubkeys( &doubleBblock, 1, key, D, Q );
+ 

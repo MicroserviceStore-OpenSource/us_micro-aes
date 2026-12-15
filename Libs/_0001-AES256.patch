@@ -1,0 +1,25 @@
+From 98c0f9df90e011ea7b19cf501d0df54662043ae2 Mon Sep 17 00:00:00 2001
+From: DEV | Microservice Store <dev@microservicestore.com>
+Date: Sat, 4 Jul 2026 13:35:49 +0100
+Subject: [PATCH] AES256
+
+---
+ micro_aes.h | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/micro_aes.h b/micro_aes.h
+index 9e09003..ce70d33 100644
+--- a/micro_aes.h
++++ b/micro_aes.h
+@@ -14,7 +14,7 @@
+ /**----------------------------------------------------------------------------
+ You can use different AES algorithms by changing this macro. Default is AES-128
+  -----------------------------------------------------------------------------*/
+-#define AES___     128     /* or 256 (or 192; not standardized in some modes) */
++#define AES___     256     /* AES-256 selected for the MicroAES Microservice */
+ 
+ /**----------------------------------------------------------------------------
+ AES block-cipher modes of operation. The following modes can be enabled/disabled
+-- 
+2.48.1.windows.1
+
